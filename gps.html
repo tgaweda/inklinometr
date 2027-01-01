@@ -1,0 +1,251 @@
+<!-- Ścieżka: proba_GPS/gps.html -->
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS dla inklinometru – próba</title>
+<style>
+  [hidden]{display:none!important}
+  :root{--tlo:#0f2137;--karta:#17304d;--linia:#3a5c84;--tekst:#eef4fb;--szary:#b4c5d8;--mieta:#5ff0cc;--blad:#ff9d96;--uwaga:#ffc04d}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--tlo);color:var(--tekst);font:17px/1.5 system-ui,sans-serif}
+  main{max-width:560px;margin:0 auto;padding:16px}
+  h1{font-size:24px;margin:0 0 8px} p{margin:8px 0}
+  section{background:var(--karta);border-radius:12px;padding:16px;margin:14px 0}
+  button{font:inherit;font-weight:700;color:var(--tekst);background:var(--tlo);border:1px solid var(--linia);border-radius:10px;padding:14px 18px;min-height:52px;width:100%;margin-top:8px;cursor:pointer}
+  button.glowny{background:var(--mieta);border-color:var(--mieta);color:#062a22}
+  button:disabled{opacity:.45;cursor:default}
+  button:focus-visible{outline:3px solid var(--uwaga);outline-offset:2px}
+  .szary{color:var(--szary);font-size:15px}
+  .blad{color:var(--blad)} .ok{color:var(--mieta)}
+  #stan{font-weight:600;min-height:1.5em}
+  dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0}
+  dt{color:var(--szary)} dd{margin:0;text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+  #v{font-size:30px;color:var(--mieta)}
+  #log{background:#08131f;border-radius:8px;padding:8px;height:150px;overflow:auto;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+  <h1>GPS dla inklinometru <span class="szary">próba</span></h1>
+  <section>
+    <p>Podłącz inklinometr kablem USB do telefonu z Androidem. W inklinometrze musi być program 1.8.1-GPS.</p>
+    <button id="polacz" class="glowny">Połącz i wysyłaj GPS</button>
+    <button id="przyklad">Połącz i wysyłaj dane przykładowe</button>
+    <button id="stop" hidden>Zakończ</button>
+    <p id="stan" role="status"></p>
+    <p class="szary">Zostaw tę stronę otwartą i ekran włączony. Po zablokowaniu telefonu wysyłanie się zatrzyma. Nie obsługuj telefonu podczas jazdy.</p>
+  </section>
+  <section>
+    <dl>
+      <dt>Prędkość</dt><dd id="v">–</dd>
+      <dt>Kierunek</dt><dd id="k">–</dd>
+      <dt>Wysokość</dt><dd id="w">–</dd>
+      <dt>Położenie</dt><dd id="p">–</dd>
+      <dt>Dokładność</dt><dd id="d">–</dd>
+      <dt>Odczytów z GPS</dt><dd id="n">0</dd>
+      <dt>Średni odstęp odczytów</dt><dd id="o">–</dd>
+    </dl>
+  </section>
+  <section>
+    <p class="szary">Dane trafiają tylko do urządzenia przez kabel. Strona nie wysyła ich do internetu i niczego nie zapisuje. W raporcie nie ma współrzędnych.</p>
+    <button id="kopiuj">Kopiuj raport</button>
+    <p id="wr" role="status"></p>
+    <div id="log" tabindex="0" aria-label="Raport"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const android = /Android/i.test(navigator.userAgent);
+let lacze = null, obserwator = null, zegar = null, blokada = null, ostatni = null, przyklad = false, startMs = 0, ile = 0, odczyty = [];
+
+function zapisz(t) {
+  const l = $("log");
+  l.textContent = (l.textContent + new Date().toLocaleTimeString("pl-PL") + "  " + t + "\n").slice(-20000);
+  l.scrollTop = l.scrollHeight;
+}
+function stan(t, klasa = "") {
+  if ($("stan").textContent === t) return;
+  $("stan").textContent = t; $("stan").className = klasa; if (t) zapisz(t);
+}
+
+// ---------------------------------------------------------------- połączenie
+// Android: bezpośrednio przez WebUSB, bo nie każdy telefon udostępnia porty szeregowe.
+async function otworzUsb() {
+  const u = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x2E8A }] });
+  await u.open();
+  if (!u.configuration) await u.selectConfiguration(1);
+  const klasa = f => u.configuration.interfaces.find(i => f(i.alternates[0], i.interfaceNumber));
+  const ster = klasa(a => a.interfaceClass === 2 && a.interfaceSubclass === 2);                    // port szeregowy, a nie karta sieciowa
+  const dane = ster && klasa((a, nr) => a.interfaceClass === 10 && nr === ster.interfaceNumber + 1);
+  if (!ster || !dane) throw new Error("To urządzenie nie ma portu do danych. Jeśli ekran inklinometru jest czarny, odłącz kabel i podłącz ponownie.");
+  await u.claimInterface(ster.interfaceNumber);
+  await u.claimInterface(dane.interfaceNumber);
+  const punkt = k => dane.alternates[0].endpoints.find(e => e.direction === k && e.type === "bulk");
+  const wy = punkt("out").endpointNumber, we = punkt("in");
+  const rozkaz = (request, value, data) => u.controlTransferOut({ requestType: "class", recipient: "interface", request, value, index: ster.interfaceNumber }, data);
+  await rozkaz(0x20, 0, new Uint8Array([0x00, 0xC2, 0x01, 0x00, 0, 0, 8]));     // 115200, 8N1
+  await rozkaz(0x22, 1);                                                         // DTR: bez tego płytka nic nie odsyła
+  let czynne = true;
+  (async () => {
+    const d = new TextDecoder();
+    try { while (czynne) { const r = await u.transferIn(we.endpointNumber, we.packetSize); if (r.data?.byteLength) odebrano(d.decode(r.data, { stream: true })); } }
+    catch { if (czynne) zerwane(); }
+  })();
+  return {
+    nazwa: "WebUSB", wyslij: async b => { const r = await u.transferOut(wy, b); if (r.status !== "ok") throw new Error("Błąd wysyłania: " + r.status); },
+    zamknij: async () => { czynne = false; try { await rozkaz(0x22, 0); } catch { /* odłączono */ } try { await u.close(); } catch { /* odłączono */ } }
+  };
+}
+async function otworzPort() {
+  const p = await navigator.serial.requestPort();
+  await p.open({ baudRate: 115200 });
+  await p.setSignals({ dataTerminalReady: true });
+  let czynne = true, r = null;
+  const petla = (async () => {
+    const d = new TextDecoder();
+    try { r = p.readable.getReader(); for (;;) { const x = await r.read(); if (x.done) break; odebrano(d.decode(x.value, { stream: true })); } }
+    catch { /* odłączono */ } finally { try { r?.releaseLock(); } catch { /* odłączono */ } }
+    if (czynne) zerwane();
+  })();
+  const w = p.writable.getWriter();
+  return {
+    nazwa: "port szeregowy", wyslij: b => w.write(b),
+    zamknij: async () => { czynne = false; try { w.releaseLock(); await r?.cancel(); await petla; await p.close(); } catch { /* odłączono */ } }
+  };
+}
+let bufor = "", cfg = null;
+function odebrano(t) {
+  bufor += t;
+  const c = bufor.split(/\r?\n/);
+  bufor = c.pop().slice(-2000);
+  for (const l of c) if (l.startsWith("CFG ")) { cfg = l; zapisz("< " + l.slice(0, 60)); }
+}
+const wyslij = t => lacze.wyslij(new TextEncoder().encode(t));
+function zerwane() { if (lacze) { zakoncz(); stan("Inklinometr został odłączony.", "blad"); } }
+
+// ---------------------------------------------------------------- zdania NMEA
+function zdanie(t) {
+  let s = 0;
+  for (const c of t) s ^= c.charCodeAt(0);
+  return "$" + t + "*" + s.toString(16).toUpperCase().padStart(2, "0") + "\r\n";
+}
+function stopnie(v, cyfr, plus, minus) {
+  // Zaokrąglenie liczone na całych częściach minuty, żeby nie wyszło 60 minut.
+  const j = Math.round(Math.abs(v) * 600000), st = Math.floor(j / 600000), m = (j % 600000) / 10000;
+  return String(st).padStart(cyfr, "0") + m.toFixed(4).padStart(7, "0") + "," + (v < 0 ? minus : plus);
+}
+const jest = v => typeof v === "number" && Number.isFinite(v);
+function nmea(p, demo) {
+  const d = new Date(p ? p.czas : Date.now()).toISOString(), g = d.slice(11, 19).replaceAll(":", "") + ".00", data = d.slice(8, 10) + d.slice(5, 7) + d.slice(2, 4);
+  if (!p) return zdanie(`GPRMC,${g},V,,,,,,,${data},,`) + zdanie(`PINKD,,${demo ? 1 : 0}`);
+  const poz = stopnie(p.szer, 2, "N", "S") + "," + stopnie(p.dlug, 3, "E", "W");
+  return zdanie(`GPRMC,${g},A,${poz},${jest(p.v) ? (p.v * 3600 / 1852).toFixed(2) : ""},${jest(p.kier) ? p.kier.toFixed(1) : ""},${data},,`) +
+         zdanie(`GPGGA,${g},${poz},1,,,${jest(p.wys) ? p.wys.toFixed(1) : ""},M,,M,,`) +
+         zdanie(`PINKD,${jest(p.dokl) ? Math.round(p.dokl) : ""},${demo ? 1 : 0}`);
+}
+
+// ---------------------------------------------------------------- dane
+function pokaz(p) {
+  const l = (v, n) => v.toLocaleString("pl-PL", { minimumFractionDigits: n, maximumFractionDigits: n });
+  $("v").textContent = p && jest(p.v) ? l(p.v * 3.6, 1) + " km/h" : "–";
+  $("k").textContent = p && jest(p.kier) ? l(p.kier, 0) + "°" : "–";
+  $("w").textContent = p && jest(p.wys) ? l(p.wys, 0) + " m" : "–";
+  $("p").textContent = p ? p.szer.toFixed(5) + ", " + p.dlug.toFixed(5) : "–";
+  $("d").textContent = p && jest(p.dokl) ? "±" + l(p.dokl, 0) + " m" : "–";
+  $("n").textContent = ile;
+  $("o").textContent = odczyty.length > 1 ? l((odczyty.at(-1) - odczyty[0]) / (odczyty.length - 1) / 1000, 1) + " s" : "–";
+}
+function nowy(p) {
+  ostatni = p; ile++;
+  odczyty.push(performance.now()); if (odczyty.length > 20) odczyty.shift();
+  pokaz(p);
+}
+function zGps(x) {
+  const c = x.coords;
+  nowy({ czas: x.timestamp, kiedy: performance.now(), szer: c.latitude, dlug: c.longitude, v: c.speed, kier: c.heading, wys: c.altitude, dokl: c.accuracy });
+  if (ile <= 3 || ile % 30 === 0) zapisz(`odczyt ${ile}: prędkość ${c.speed ?? "brak"}, kierunek ${c.heading ?? "brak"}, wysokość ${c.altitude ?? "brak"}, dokładność ${Math.round(c.accuracy)} m`);
+}
+function przykladowy() {
+  const t = (performance.now() - startMs) / 1000, v = 12 + 8 * Math.sin(t / 8), kier = (t * 6) % 360;
+  nowy({ czas: Date.now(), kiedy: performance.now(), szer: 50 + 0.002 * Math.cos(kier * Math.PI / 180), dlug: 20 + 0.003 * Math.sin(kier * Math.PI / 180), v, kier, wys: 260 + 15 * Math.sin(t / 20), dokl: 5 });
+}
+let wTrakcie = false;
+async function takt() {
+  if (!lacze || wTrakcie) return;
+  wTrakcie = true;
+  try {
+    if (przyklad) przykladowy();
+    const swiezy = ostatni && performance.now() - ostatni.kiedy < 4000;
+    await wyslij(nmea(swiezy ? ostatni : null, przyklad));
+    if (lacze) stan(przyklad ? "Wysyłam dane przykładowe." : swiezy ? "Wysyłam dane GPS." : "Połączono. Czekam na odczyt GPS…", swiezy ? "ok" : "");
+  } catch (e) { if (lacze) { await zakoncz(); stan("Połączenie przerwane: " + e.message, "blad"); } }
+  wTrakcie = false;
+}
+async function zostawEkran() {
+  try { blokada = await navigator.wakeLock?.request("screen"); } catch { zapisz("Telefon nie pozwolił zablokować wygaszania ekranu."); }
+}
+
+// ---------------------------------------------------------------- start i koniec
+async function zacznij(demo) {
+  $("polacz").disabled = $("przyklad").disabled = true;
+  stan("");
+  let l = null;
+  try {
+    if (!demo) {
+      if (!isSecureContext) throw new Error("GPS działa tylko na stronie z adresem https://.");
+      if (!("geolocation" in navigator)) throw new Error("Ta przeglądarka nie podaje położenia.");
+    }
+    const usb = "usb" in navigator && (android || !("serial" in navigator));
+    if (!usb && !("serial" in navigator)) throw new Error("Ta przeglądarka nie obsługuje USB. Użyj Chrome na telefonie z Androidem. iPhone nie zadziała.");
+    l = await (usb ? otworzUsb() : otworzPort());
+    cfg = null; bufor = "";
+    lacze = l;
+    await wyslij("\nKONFIG\n");
+    for (let i = 0; i < 30 && !cfg; i++) await new Promise(r => setTimeout(r, 100));
+    const wersja = cfg?.match(/wersja=([^;]+)/)?.[1];
+    if (!wersja) throw new Error("Urządzenie nie odpowiada jak inklinometr. Odłącz kabel, podłącz ponownie i spróbuj jeszcze raz.");
+    if (!/GPS/.test(wersja)) throw new Error(`W urządzeniu jest program ${wersja}. Do tej próby wgraj 1.8.1-GPS.`);
+    zapisz(`Połączono przez ${l.nazwa}, program ${wersja}.`);
+    przyklad = demo; startMs = performance.now(); ostatni = null; ile = 0; odczyty = []; pokaz(null);
+    if (!demo) obserwator = navigator.geolocation.watchPosition(zGps, e => {
+      zapisz("GPS: " + e.message);
+      if (e.code === 1) { zakoncz(); stan("Brak zgody na położenie. Włącz lokalizację w telefonie i zezwól na nią tej stronie.", "blad"); }
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+    zegar = setInterval(takt, 1000); takt();
+    await zostawEkran();
+    $("polacz").hidden = $("przyklad").hidden = true; $("stop").hidden = false;
+  } catch (e) {
+    lacze = null;
+    await l?.zamknij();
+    stan(e.name === "NotFoundError" ? "Nie wybrano inklinometru z listy. Jeśli lista była pusta, sprawdź kabel: musi przesyłać dane." :
+         e.name === "SecurityError" || e.name === "NetworkError" ? "Telefon nie pozwolił otworzyć połączenia USB. Odłącz kabel, podłącz ponownie i spróbuj jeszcze raz. (" + e.message + ")" : e.message, "blad");
+  }
+  $("polacz").disabled = $("przyklad").disabled = false;
+}
+async function zakoncz() {
+  const l = lacze;
+  lacze = null;
+  clearInterval(zegar);
+  if (obserwator !== null) navigator.geolocation.clearWatch(obserwator);
+  obserwator = null;
+  blokada?.release().catch(() => {}); blokada = null;
+  $("polacz").hidden = $("przyklad").hidden = false; $("stop").hidden = true;
+  await l?.zamknij();
+}
+$("polacz").onclick = () => zacznij(false);
+$("przyklad").onclick = () => zacznij(true);
+$("stop").onclick = async () => { await zakoncz(); stan("Zakończono."); };
+document.addEventListener("visibilitychange", () => { if (!document.hidden && lacze) zostawEkran(); });
+$("kopiuj").onclick = async () => {
+  const t = $("log").textContent;
+  try { await navigator.clipboard.writeText(t); $("wr").textContent = "Skopiowano."; }
+  catch { getSelection().selectAllChildren($("log")); $("wr").textContent = "Raport jest zaznaczony. Skopiuj go."; }
+};
+zapisz(navigator.userAgent);
+zapisz(`https: ${isSecureContext ? "tak" : "NIE"}, WebUSB: ${"usb" in navigator ? "tak" : "nie"}, port szeregowy: ${"serial" in navigator ? "tak" : "nie"}`);
+</script>
+</body>
+</html>
